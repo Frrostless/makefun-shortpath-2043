@@ -20,7 +20,9 @@ from heapq import heappop, heappush
 # Edges are packed into one int (v << 40 | w, valid since
 # w <= 10^12 < 2^40); self-loops are dropped (they can never improve
 # a distance). Distances live in flat arrays guarded by a per-source
-# token, avoiding per-source dict/array setup. With few sources the
+# token, avoiding per-source dict/array setup; target lookup in the
+# few-source path likewise uses token-marked flat arrays instead of a
+# dict get per heap pop. With few sources the
 # heap holds packed ints (d << 15 | u, valid since u < 2^15);
 # with many sources tuple entries measured faster.
 # This is a short-lived single-case process with no reference cycles
@@ -100,9 +102,14 @@ def solve(data):
         pop = heappop
         push = heappush
         if len(by_src) <= 64:
+            tmark = [0] * n
+            tqi = [None] * n
             for s, targets in by_src.items():
                 token += 1
                 remaining = len(targets)
+                for t, lst in targets.items():
+                    tmark[t] = token
+                    tqi[t] = lst
                 dist[s] = 0
                 seen[s] = token
                 heap = [s]
@@ -112,7 +119,7 @@ def solve(data):
                     u = pk & 32767
                     if d != dist[u]:
                         continue
-                    lst = targets.get(u)
+                    lst = tqi[u] if tmark[u] == token else None
                     if lst is not None:
                         sd = str(d)
                         if type(lst) is int:
