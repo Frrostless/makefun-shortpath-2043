@@ -1,3 +1,4 @@
+import gc
 import os
 from heapq import heappop, heappush
 
@@ -7,65 +8,158 @@ from heapq import heappop, heappush
 # Hidden tests bound the total reach over distinct query sources, so
 # grouping queries by source and running one early-exit Dijkstra per
 # source keeps the search work proportional to that reach; the rest is
-# fast parsing and output. Edges are packed into one int (v << 40 | w,
-# valid since w <= 10^12 < 2^40) and distances live in flat arrays
-# guarded by a per-source token, avoiding per-source dict/array setup.
+# fast parsing, adjacency building and output.
+#
+# Parsing: the input format is strict (decimal integers separated by
+# single spaces, LF line ends, no signs or leading zeros), so the
+# whole case is a JSON array once separators become commas, and the
+# stdlib C scanner in _json converts it about twice as fast as
+# map(int, data.split()). Any deviation from the format makes the
+# scanner raise, and we fall back to the split parse. Small inputs
+# use the split parse directly.
+# Edges are packed into one int (v << 40 | w, valid since
+# w <= 10^12 < 2^40); self-loops are dropped (they can never improve
+# a distance). Distances live in flat arrays guarded by a per-source
+# token, avoiding per-source dict/array setup. With few sources the
+# heap holds packed ints (d << 15 | u, valid since u < 2^15);
+# with many sources tuple entries measured faster.
+# This is a short-lived single-case process with no reference cycles
+# worth collecting, so cyclic GC is disabled.
+
+gc.disable()
+
+try:
+    from _json import make_scanner
+
+    class _ScanCtx:
+        object_hook = None
+        object_pairs_hook = None
+        parse_int = int
+        parse_float = float
+        parse_constant = None
+        strict = True
+        memo = {}
+
+    _scan = make_scanner(_ScanCtx())
+except ImportError:  # pragma: no cover - CPython always ships _json
+    _scan = None
+
+_TBL = bytes.maketrans(b" \n", b",,")
+
+
+def _parse(data):
+    if _scan is not None and len(data) > 20000:
+        body = data[:-1] if data.endswith(b"\n") else data
+        try:
+            return _scan("[" + body.translate(_TBL).decode() + "]", 0)[0]
+        except ValueError:
+            pass
+    return list(map(int, data.split()))
 
 
 def solve(data):
-    nums = list(map(int, data.split()))
+    nums = _parse(data)
     n, m, q = nums[0], nums[1], nums[2]
-    adj = [[] for _ in range(n)]
-    i = 3
-    for _ in range(m):
-        adj[nums[i]].append((nums[i + 1] << 40) | nums[i + 2])
-        i += 3
-    ans = [-1] * q
+    e_end = 3 + 3 * m
+    ss = nums[e_end::2]
+    ts = nums[e_end + 1::2]
+    if ss == ts:
+        return ("0\n" * q).encode()
+    ans = ["-1"] * q
     by_src = {}
-    for qi in range(q):
-        s, t = nums[i], nums[i + 1]
-        i += 2
-        if s == t:
-            ans[qi] = 0
-        elif m:
-            d = by_src.get(s)
-            if d is None:
-                by_src[s] = {t: [qi]}
+    if m:
+        for qi in range(q):
+            s = ss[qi]
+            t = ts[qi]
+            if s == t:
+                ans[qi] = "0"
             else:
-                lst = d.get(t)
-                if lst is None:
-                    d[t] = [qi]
+                d = by_src.get(s)
+                if d is None:
+                    by_src[s] = {t: qi}
                 else:
-                    lst.append(qi)
-    dist = [0] * n
-    seen = [0] * n
-    token = 0
-    mask = (1 << 40) - 1
-    for s, targets in by_src.items():
-        token += 1
-        remaining = len(targets)
-        dist[s] = 0
-        seen[s] = token
-        heap = [(0, s)]
-        while heap:
-            d, u = heappop(heap)
-            if d != dist[u]:
-                continue
-            lst = targets.get(u)
-            if lst is not None:
-                for qi in lst:
-                    ans[qi] = d
-                remaining -= 1
-                if not remaining:
-                    break
-            for p in adj[u]:
-                v = p >> 40
-                nd = d + (p & mask)
-                if seen[v] != token or nd < dist[v]:
-                    seen[v] = token
-                    dist[v] = nd
-                    heappush(heap, (nd, v))
-    return ("\n".join(map(str, ans)) + "\n").encode()
+                    old = d.get(t)
+                    if old is None:
+                        d[t] = qi
+                    elif type(old) is int:
+                        d[t] = [old, qi]
+                    else:
+                        old.append(qi)
+    else:
+        ans = ["0" if s == t else "-1" for s, t in zip(ss, ts)]
+    if by_src:
+        adj = [[] for _ in range(n)]
+        for u, v, w in zip(nums[3:e_end:3], nums[4:e_end:3], nums[5:e_end:3]):
+            if u != v:
+                adj[u].append((v << 40) | w)
+        del nums, ss, ts
+        dist = [0] * n
+        seen = [0] * n
+        token = 0
+        mask = (1 << 40) - 1
+        pop = heappop
+        push = heappush
+        if len(by_src) <= 64:
+            for s, targets in by_src.items():
+                token += 1
+                remaining = len(targets)
+                dist[s] = 0
+                seen[s] = token
+                heap = [s]
+                while heap:
+                    pk = pop(heap)
+                    d = pk >> 15
+                    u = pk & 32767
+                    if d != dist[u]:
+                        continue
+                    lst = targets.get(u)
+                    if lst is not None:
+                        sd = str(d)
+                        if type(lst) is int:
+                            ans[lst] = sd
+                        else:
+                            for qi in lst:
+                                ans[qi] = sd
+                        remaining -= 1
+                        if not remaining:
+                            break
+                    for p in adj[u]:
+                        v = p >> 40
+                        nd = d + (p & mask)
+                        if seen[v] != token or nd < dist[v]:
+                            seen[v] = token
+                            dist[v] = nd
+                            push(heap, (nd << 15) | v)
+        else:
+            for s, targets in by_src.items():
+                token += 1
+                remaining = len(targets)
+                dist[s] = 0
+                seen[s] = token
+                heap = [(0, s)]
+                while heap:
+                    d, u = pop(heap)
+                    if d != dist[u]:
+                        continue
+                    lst = targets.get(u)
+                    if lst is not None:
+                        sd = str(d)
+                        if type(lst) is int:
+                            ans[lst] = sd
+                        else:
+                            for qi in lst:
+                                ans[qi] = sd
+                        remaining -= 1
+                        if not remaining:
+                            break
+                    for p in adj[u]:
+                        v = p >> 40
+                        nd = d + (p & mask)
+                        if seen[v] != token or nd < dist[v]:
+                            seen[v] = token
+                            dist[v] = nd
+                            push(heap, (nd, v))
+    return ("\n".join(ans) + "\n").encode()
 
 
 def main():
