@@ -70,13 +70,14 @@ def solve(data):
     ans = ["-1"] * q
     by_src = {}
     if m:
+        by_src_get = by_src.get
         for qi in range(q):
             s = ss[qi]
             t = ts[qi]
             if s == t:
                 ans[qi] = "0"
             else:
-                d = by_src.get(s)
+                d = by_src_get(s)
                 if d is None:
                     by_src[s] = {t: qi}
                 else:
@@ -141,6 +142,7 @@ def solve(data):
             for s, targets in by_src.items():
                 token += 1
                 remaining = len(targets)
+                targets_get = targets.get
                 dist[s] = 0
                 seen[s] = token
                 heap = [(0, s)]
@@ -148,7 +150,7 @@ def solve(data):
                     d, u = pop(heap)
                     if d != dist[u]:
                         continue
-                    lst = targets.get(u)
+                    lst = targets_get(u)
                     if lst is not None:
                         sd = str(d)
                         if type(lst) is int:
